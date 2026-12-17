@@ -1,0 +1,4 @@
+#!/bin/bash
+# Fake flock: logs the call and takes the lock unless $STUB_DIR/flock-fail exists.
+echo "flock $*" >> "$STUB_LOG"
+[ ! -f "$STUB_DIR/flock-fail" ]

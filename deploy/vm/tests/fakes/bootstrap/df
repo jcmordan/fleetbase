@@ -1,0 +1,10 @@
+#!/bin/bash
+# Fake `df -Pk <path>` (any other form exits 99): the available column is $FAKE_DF_KB. The path asked about is recorded in
+# $FAKE_LOG.lookups so a test can check it exists and sits above /var/lib/fleetbase. Not logged as a call.
+if [ "${1:-}" != -Pk ] || [ "$#" -ne 2 ]; then
+  echo "df stub: expected 'df -Pk <path>', got: $*" >&2
+  exit 99
+fi
+echo "df $2" >> "$FAKE_LOG.lookups"
+echo 'Filesystem     1024-blocks      Used Available Capacity Mounted on'
+echo "/dev/fakefs      900000000 1000000 ${FAKE_DF_KB:-900000000}       1% /fake-mount"

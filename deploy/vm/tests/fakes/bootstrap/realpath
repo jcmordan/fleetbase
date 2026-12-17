@@ -1,0 +1,33 @@
+#!/bin/bash
+# Fake `realpath -m -- <path>` (macOS has no -m): the path made absolute, `.` and `..` resolved, and every
+# symlink on the way followed, also when the path does not exist (the part that does not exist is kept
+# as written). Lookups are not logged.
+if [ "${1:-} ${2:-}" != '-m --' ] || [ "$#" -ne 3 ]; then
+  echo "realpath stub: expected 'realpath -m -- <path>', got: $*" >&2
+  exit 99
+fi
+path=$3
+case $path in /*) ;; *) path="$PWD/$path" ;; esac
+rest=${path#/}
+out=""
+hops=0
+while [ -n "$rest" ]; do
+  comp=${rest%%/*}
+  if [ "$rest" = "$comp" ]; then rest=""; else rest=${rest#*/}; fi
+  case $comp in
+    '' | .) continue ;;
+    ..) out=${out%/*}; continue ;;
+  esac
+  if [ -L "$out/$comp" ]; then
+    hops=$((hops + 1))
+    if [ "$hops" -gt 40 ]; then echo "realpath: too many levels of symbolic links" >&2; exit 1; fi
+    target=$(readlink "$out/$comp")
+    case $target in
+      /*) out=""; rest="${target#/}${rest:+/$rest}" ;;
+      *) rest="$target${rest:+/$rest}" ;;
+    esac
+  else
+    out="$out/$comp"
+  fi
+done
+printf '%s\n' "${out:-/}"

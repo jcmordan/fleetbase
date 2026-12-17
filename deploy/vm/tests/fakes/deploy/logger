@@ -1,0 +1,4 @@
+#!/bin/bash
+# Fake logger: the journal. Every call is one line in $STUB_LOG.
+echo "logger $*" >> "$STUB_LOG"
+exit 0

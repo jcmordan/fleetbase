@@ -1,0 +1,77 @@
+# OpenBao Agent of this VM's Fleetbase stack. bootstrap.sh copies it to /etc/systemd/system/ and
+# never starts or enables it: the operator does, after writing role_id and secret_id
+# (deploy/vm/README.md). Separate from micro-erp's bao-agent-vm.service on purpose: each agent has
+# its own AppRole, config, runtime directory and lock, so neither can read the other's secrets in
+# OpenBao. On disk this is weaker: the unit runs as root with CAP_DAC_OVERRIDE and /etc stays
+# readable, so a compromised agent could read micro-erp's files (/etc/micro-erp/env,
+# /etc/bao-agent/vm/secret_id). The sandbox below limits what it can write, not what it can read.
+[Unit]
+Description=OpenBao Agent for the Fleetbase VM stack
+Documentation=file:///etc/bao-agent/fleetbase/agent.hcl
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/bao agent -config=/etc/bao-agent/fleetbase/agent.hcl
+# agent.hcl keeps its pid file here and apply-fleetbase.sh its lock; /run is emptied on reboot.
+RuntimeDirectory=bao-agent-fleetbase
+RuntimeDirectoryMode=0700
+# bao opens $HOME/.bao (the token helper config) at start: point HOME at the RuntimeDirectory above
+# (%t is /run for a system unit) so it never needs /root.
+Environment=HOME=%t/bao-agent-fleetbase
+# The agent exits when OpenBao stays unreachable, a key is missing, or apply-fleetbase.sh refuses a
+# render (a secret that belongs to another environment). systemd retries; a refused render loops
+# visibly in the journal while the last good files keep serving.
+Restart=on-failure
+RestartSec=15
+TimeoutStopSec=30
+
+# Sandbox. The agent runs as root to write root-owned files and to run apply-fleetbase.sh, which
+# chowns them and reaches the stack user's manager with `systemctl --user -M fleetbase@.host`.
+#
+# No setuid binary or file capability can raise its privileges, whatever the agent runs into.
+NoNewPrivileges=true
+# The whole file system is read-only for it (so /etc stays readable) except the paths below,
+# the RuntimeDirectory, and the private /tmp.
+ProtectSystem=strict
+# The only places it writes: the staged renders (and their snapshots), and what apply-fleetbase.sh
+# promotes into env/ and registry/ (through a temporary file and a rename in the same directory).
+# Deliberately not /etc/fleetbase itself: expected.env (the guard's own reference), environment and
+# ssh/authorized_keys stay read-only for the agent and the hook.
+ReadWritePaths=/etc/fleetbase/rendered /etc/fleetbase/env /etc/fleetbase/registry
+# /home and /root are read-only, and /run/user stays reachable: systemctl --machine talks to the
+# stack user's manager through its bus under /run/user, which ProtectHome=true would hide.
+ProtectHome=read-only
+# Its own /tmp and no access to device nodes: it needs neither.
+PrivateTmp=true
+PrivateDevices=true
+# No writes to kernel variables, no module loading, no cgroup changes.
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+# OpenBao over TCP (IPv4 and IPv6) and the systemd buses and resolver over AF_UNIX; no raw, packet
+# or netlink sockets.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# Nothing else of root's power is kept. What the hook (apply-fleetbase.sh) and the agent need:
+#   CAP_CHOWN         chown the promoted files to root:fleetbase
+#   CAP_FOWNER        chmod a file that is already owned by another user
+#   CAP_DAC_OVERRIDE  read and replace files whose mode excludes root: the registry and env
+#                     directories are group-owned
+#   CAP_SETUID        systemctl --user -M fleetbase@.host switches to the stack user's uid to reach
+#   CAP_SETGID        that user's manager under /run/user/<uid> (both needed; confirmed by the
+#                     systemd-run check in deploy/vm/README.md before the agent is started)
+CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_SETUID CAP_SETGID
+# Only the system calls of ordinary services (which include the chown and setuid families above);
+# no mount, clock, swap, reboot, module or debugging calls.
+SystemCallFilter=@system-service
+# No new namespaces, no setuid or setgid bits on files it creates, no personality switch, no access
+# to the kernel log or the clock: the agent needs none of them.
+RestrictNamespaces=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ProtectKernelLogs=true
+ProtectClock=true
+
+[Install]
+WantedBy=multi-user.target

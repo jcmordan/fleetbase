@@ -1,0 +1,22 @@
+# Redis for the Fleetbase stack: rootless Podman Quadlet for the fleetbase user.
+# No Image= here: bootstrap.sh writes redis.container.d/10-image.conf from --redis-image, pinned by
+# digest (never :latest). Never published to the host.
+
+[Unit]
+Description=Fleetbase Redis
+
+[Container]
+ContainerName=redis
+Network=fleetbase.network
+HealthCmd=redis-cli ping
+HealthInterval=10s
+HealthTimeout=5s
+HealthRetries=5
+Notify=healthy
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,24 @@
+# Console (nginx serving the Ember build) for the Fleetbase stack: rootless Podman Quadlet for the
+# fleetbase user.
+# No Image= here: fleetbase-deploy writes console.container.d/10-image.conf with the digest it pulled.
+# Wants/After only, never Requires, BindsTo or PartOf (see application.container).
+
+[Unit]
+Description=Fleetbase console (nginx)
+
+[Container]
+ContainerName=console
+Pull=never
+Network=fleetbase.network
+# Loopback only: the deploy health probe curls it from the host.
+PublishPort=127.0.0.1:18001:4200
+# The runtime config (API and socket hosts), written by bootstrap.sh from its flags. The image reads
+# it only when it was built with DISABLE_RUNTIME_CONFIG=false.
+Volume=/etc/fleetbase/console/fleetbase.config.json:/usr/share/nginx/html/fleetbase.config.json:ro
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
