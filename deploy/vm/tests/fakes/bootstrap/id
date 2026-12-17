@@ -1,0 +1,19 @@
+#!/bin/bash
+# Fake id. `id -u` is $FAKE_UID (0, root, by default); `id -u fleetbase` and `id -u microerp` follow the
+# same facts as the fake getent. Lookups are not logged; any other form is.
+if [ "${1:-}" = -u ]; then
+  case "${2:-}" in
+    '') echo "${FAKE_UID:-0}"; exit 0 ;;
+    fleetbase)
+      if [ -n "${FAKE_USER_EXISTS:-}" ] || grep -q '^useradd ' "$FAKE_LOG" 2>/dev/null; then
+        echo "${FAKE_FLEETBASE_UID:-1001}"
+        exit 0
+      fi
+      echo "id: 'fleetbase': no such user" >&2
+      exit 1
+      ;;
+    microerp) echo "${FAKE_MICROERP_UID:-1002}"; exit 0 ;;
+    *) echo "id: '$2': no such user" >&2; exit 1 ;;
+  esac
+fi
+printf 'id %s\n' "$*" >> "$FAKE_LOG"

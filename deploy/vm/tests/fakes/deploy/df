@@ -1,0 +1,6 @@
+#!/bin/bash
+# Fake df -Pk <dir>: the available column is the number in $STUB_DIR/df-avail (plenty by default).
+echo "df $*" >> "$STUB_LOG"
+avail=$(cat "$STUB_DIR/df-avail" 2>/dev/null || echo 999999999)
+echo 'Filesystem     1024-blocks      Used Available Capacity Mounted on'
+echo "/dev/fakefs      1000000000 1000000 $avail       1% /fake"

@@ -1,0 +1,19 @@
+#!/bin/bash
+# Fake `stat -c %U -- <path>` (BSD stat has no -c): the owner of an existing path. Everything is owned by
+# root unless $FAKE_OWNERS, a file of `<absolute path> <user>` lines, says otherwise. Not logged.
+if [ "${1:-} ${2:-} ${3:-}" != '-c %U --' ] || [ "$#" -ne 4 ]; then
+  echo "stat stub: expected 'stat -c %U -- <path>', got: $*" >&2
+  exit 99
+fi
+path=$4
+if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+  echo "stat: cannot statx '$path': No such file or directory" >&2
+  exit 1
+fi
+owner=root
+if [ -n "${FAKE_OWNERS:-}" ] && [ -f "$FAKE_OWNERS" ]; then
+  while read -r owned user; do
+    [ "$owned" = "$path" ] && owner=$user
+  done < "$FAKE_OWNERS"
+fi
+echo "$owner"

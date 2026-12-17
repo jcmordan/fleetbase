@@ -1,0 +1,25 @@
+# Scheduler for the Fleetbase stack: the API image running the crontab with go-crond.
+# No Image= here: fleetbase-deploy writes scheduler.container.d/10-image.conf with the same digest as
+# application (see application.container). Not published.
+
+[Unit]
+Description=Fleetbase scheduler
+Wants=mysql.service redis.service mailpit.service
+After=mysql.service redis.service mailpit.service
+
+[Container]
+ContainerName=scheduler
+Pull=never
+Network=fleetbase.network
+EnvironmentFile=/etc/fleetbase/api-common.env
+EnvironmentFile=/etc/fleetbase/env/api.env
+Volume=api-extensions.volume:/fleetbase/api/extensions
+Volume=storage-app.volume:/fleetbase/api/storage/app
+Exec=go-crond --verbose root:./crontab
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

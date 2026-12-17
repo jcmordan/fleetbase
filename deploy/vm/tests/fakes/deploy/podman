@@ -1,0 +1,96 @@
+#!/bin/bash
+# Fake podman for the fleetbase-deploy tests. State lives in $STUB_DIR, every call is one line in
+# $STUB_LOG (without the --log-level=warn pin, which is checked from $STUB_DIR/no-log-level.log).
+#   images                      one `repo@digest` per line, what `podman images` prints
+#   pull-fail                   a substring: pulling a ref that contains it fails
+#   rev-<repo>                  the revision label of the image of that repository
+#   bundle-<hex>                the directory `podman export` archives for that bundle digest
+#   container-<name>            `<true|false> <image>`, what `container inspect` prints
+#   run-rc, run-hang            exit code of `podman run`, or make it block until it is killed
+#   fail-mysql, fail-redis      make `podman exec` into that container fail
+#   redis-silent                redis-cli exits 0 but prints no PONG
+#   rm-migrate-fail             make `podman rm -f fleetbase-migrate` fail
+if [ "${1:-}" = --log-level=warn ]; then
+  shift
+else
+  echo "podman $*" >> "$STUB_DIR/no-log-level.log"
+fi
+echo "podman $*" >> "$STUB_LOG"
+echo "podman ${XDG_RUNTIME_DIR:-}" >> "$STUB_DIR/xdg.log"
+
+repo_of() { r=${1%%@*}; echo "${r##*/}"; }
+unknown() { echo "podman stub: $*" >&2; exit 99; }
+
+case "${1:-}" in
+  pull)
+    # pull --quiet --authfile <file> <ref>. The auth file goes to stdout, which the script must drop.
+    [ "${2:-} ${3:-}" = '--quiet --authfile' ] || unknown "unexpected pull flags $*"
+    if [ -f "$STUB_DIR/pull-fail" ] && [[ "$5" == *"$(cat "$STUB_DIR/pull-fail")"* ]]; then
+      echo "Error: initializing source docker://$5: pinging container registry: connection refused" >&2
+      exit 125
+    fi
+    cat "$4"
+    grep -qxF "$5" "$STUB_DIR/images" 2>/dev/null || echo "$5" >> "$STUB_DIR/images"
+    ;;
+  image)
+    case "${2:-}" in
+      inspect)
+        [ "${3:-}" = --format ] && [[ "${4:-}" == *org.opencontainers.image.revision* ]] || unknown "unexpected image inspect $*"
+        f="$STUB_DIR/rev-$(repo_of "$5")"
+        [ -f "$f" ] && cat "$f"
+        exit 0
+        ;;
+      exists) grep -qxF "${3:-}" "$STUB_DIR/images" 2>/dev/null; exit ;;
+      prune) exit 0 ;;
+      *) unknown "unexpected image subcommand $*" ;;
+    esac
+    ;;
+  create) echo "cid-${2##*@sha256:}" ;;
+  export)
+    tar -cf - -C "$STUB_DIR/bundle-${2#cid-}" .
+    ;;
+  rm)
+    if [ "${2:-} ${3:-}" = '-f fleetbase-migrate' ] && [ -f "$STUB_DIR/rm-migrate-fail" ]; then
+      echo 'Error: no container with name or ID "fleetbase-migrate" found' >&2
+      exit 1
+    fi
+    ;;
+  container)
+    [ "${2:-}" = inspect ] && [ "${3:-}" = --format ] && [ "${4:-}" = '{{.State.Running}} {{.ImageName}}' ] || unknown "unexpected container call $*"
+    f="$STUB_DIR/container-$5"
+    [ -f "$f" ] || exit 125
+    cat "$f"
+    ;;
+  exec)
+    case "${2:-}" in
+      mysql)
+        [ "${3:-} ${4:-} ${5:-} ${6:-} ${7:-}" = 'mysqladmin ping -h 127.0.0.1 --silent' ] || unknown "unexpected mysql exec $*"
+        [ ! -f "$STUB_DIR/fail-mysql" ]
+        exit
+        ;;
+      redis)
+        [ "${3:-} ${4:-}" = 'redis-cli ping' ] || unknown "unexpected redis exec $*"
+        [ -f "$STUB_DIR/fail-redis" ] && exit 1
+        [ -f "$STUB_DIR/redis-silent" ] && exit 0
+        echo PONG
+        ;;
+      *) unknown "unexpected exec $*" ;;
+    esac
+    ;;
+  images)
+    [ "${2:-}" = --format ] && [ "${3:-}" = '{{.Repository}}@{{.Digest}}' ] || unknown "unexpected images call $*"
+    cat "$STUB_DIR/images" 2>/dev/null
+    ;;
+  rmi)
+    grep -vxF "$2" "$STUB_DIR/images" > "$STUB_DIR/images.tmp"
+    mv "$STUB_DIR/images.tmp" "$STUB_DIR/images"
+    ;;
+  run)
+    echo "migrate-stdout-line"
+    echo "migrate-stderr-line" >&2
+    if [ -f "$STUB_DIR/run-hang" ]; then exec sleep 30; fi
+    [ -f "$STUB_DIR/run-rc" ] && exit "$(cat "$STUB_DIR/run-rc")"
+    ;;
+  *) unknown "unexpected call $*" ;;
+esac
+exit 0

@@ -1,0 +1,48 @@
+# Cloudflare tunnel for the Fleetbase stack: rootless Podman Quadlet for the fleetbase user.
+# No Image= here: bootstrap.sh writes cloudflared.container.d/10-image.conf from --cloudflared-image,
+# pinned by digest (never :latest).
+#
+# The tunnel starts at boot only where the root-owned marker /etc/fleetbase/tunnel-enabled exists. A
+# fresh VM has none, so it never serves by itself; the cut-over (deploy/vm/README.md) creates the
+# marker right before it starts the tunnel. Neither bootstrap nor the Bao Agent creates it: the agent
+# cannot write /etc/fleetbase outside its three directories. A missing marker skips the unit
+# (condition not met), it does not fail it. No fleetbase-deploy verb ever starts, stops or restarts
+# cloudflared.
+#
+# Health check. cloudflared serves its metrics on 127.0.0.1:20241 inside its own network namespace
+# (nothing else can reach it), whose /ready answers 200 only while at least one edge connection is
+# registered. The image is distroless (no shell, no curl), so the probe is cloudflared's built-in
+# `tunnel ready`, which calls that /ready and exits non-zero otherwise. It is in exec (JSON) form:
+# Podman runs a plain-string HealthCmd through /bin/sh -c, which this image does not have.
+# After a 60 s start period, 4 failures 30 s apart (about 2 minutes without a connector) make Podman
+# kill the container; it exits 137, and Restart=on-failure starts a new one. A short reconnect (all
+# four connections re-register within seconds) does not reach that.
+# What it does not cover: a cloudflared that hangs while /ready keeps answering 200, which only a
+# monitor of the public hosts catches. It covers a cloudflared that knows it lost the edge.
+# Still one container, one connector: the probe never starts a second cloudflared.
+
+[Unit]
+Description=Fleetbase Cloudflare tunnel
+After=console.service application.service socket.service
+ConditionPathExists=/etc/fleetbase/tunnel-enabled
+
+[Container]
+ContainerName=cloudflared
+Network=fleetbase.network
+Exec=tunnel --loglevel info --metrics 127.0.0.1:20241 run --protocol http2
+# TUNNEL_TOKEN (agent template cloudflared.env.ctmpl).
+EnvironmentFile=/etc/fleetbase/env/cloudflared.env
+HealthCmd=["cloudflared","tunnel","--metrics","127.0.0.1:20241","ready"]
+HealthInterval=30s
+HealthTimeout=10s
+HealthRetries=4
+HealthStartPeriod=60s
+HealthOnFailure=kill
+
+[Service]
+# Also restarts the container the health check killed (exit 137).
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

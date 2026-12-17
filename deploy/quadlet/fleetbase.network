@@ -1,0 +1,5 @@
+# The one network of the Fleetbase stack. Containers reach each other by container name
+# (mysql, redis, mailpit, application, console, socket); nothing but the loopback ports in the
+# .container files is published to the host.
+[Network]
+NetworkName=fleetbase

@@ -1,0 +1,3 @@
+#!/bin/bash
+# Fake id: the uid is $STUB_UID, 1000 by default. Not logged: it is a lookup.
+echo "${STUB_UID:-1000}"

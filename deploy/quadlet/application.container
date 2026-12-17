@@ -1,0 +1,37 @@
+# API (Octane) for the Fleetbase stack: rootless Podman Quadlet for the fleetbase user.
+# No Image= here: fleetbase-deploy writes application.container.d/10-image.conf with the digest it
+# pulled (and keeps the previous one as 10-image.conf.prev). Until the first deploy there is no
+# application.service. The image's own command (`sh ./start-api.sh`) is kept.
+# Wants/After only, never Requires, BindsTo or PartOf: restarting the API must not restart anything
+# else, and a deploy only ever restarts application, queue, scheduler, console and socket. Wants
+# still pulls mysql, redis and mailpit in when the API is started alone, but a failed or stopped
+# dependency does not stop the API.
+
+[Unit]
+Description=Fleetbase API (Octane)
+Wants=mysql.service redis.service mailpit.service
+After=mysql.service redis.service mailpit.service
+
+[Container]
+ContainerName=application
+# The deploy script pulls by digest; a restart never reaches for the network.
+Pull=never
+Network=fleetbase.network
+# Loopback only: the deploy health probe curls it from the host.
+PublishPort=127.0.0.1:18000:8000
+# Non-secret constants (copied from deploy/env/api-common.env by bootstrap.sh), then the secrets of
+# the agent template api.env.ctmpl.
+EnvironmentFile=/etc/fleetbase/api-common.env
+EnvironmentFile=/etc/fleetbase/env/api.env
+# Seeded by the image's own directories on the first start (copy-up); the one-shot migration
+# container of a deploy mounts the same volumes.
+Volume=api-extensions.volume:/fleetbase/api/extensions
+Volume=storage-app.volume:/fleetbase/api/storage/app
+
+[Service]
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=300
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,20 @@
+# Mailpit for the Fleetbase stack: the UAT mail catcher. The API sends to mailpit:1025 on the stack
+# network, so no email leaves the VM. rootless Podman Quadlet for the fleetbase user.
+# No Image= here: bootstrap.sh writes mailpit.container.d/10-image.conf from --mailpit-image, pinned
+# by digest (never :latest).
+# Only the web UI is published, on loopback; the SMTP port 1025 is not.
+
+[Unit]
+Description=Fleetbase Mailpit (UAT mail catcher, loopback UI only)
+
+[Container]
+ContainerName=mailpit
+Network=fleetbase.network
+PublishPort=127.0.0.1:18025:8025
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

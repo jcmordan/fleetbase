@@ -1,0 +1,48 @@
+name: Infra checks
+
+# Shellchecks the deploy scripts and runs their tests (deploy/**/*.test.mjs, ci/**/*.test.mjs;
+# Node built-ins only, with fakes on PATH). Informative only: not a required check, and Jenkins
+# never reads it.
+
+on:
+    push:
+        branches: [main]
+        paths:
+            - 'Jenkinsfile'
+            - 'ci/**'
+            - 'deploy/**'
+            - '.github/workflows/infra.yml'
+    pull_request:
+        paths:
+            - 'Jenkinsfile'
+            - 'ci/**'
+            - 'deploy/**'
+            - '.github/workflows/infra.yml'
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+jobs:
+    checks:
+        name: Shellcheck + Tests
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+
+        steps:
+            - name: Checkout Code
+              uses: actions/checkout@v4
+              with:
+                  persist-credentials: false
+
+            - name: Setup Node.js 22
+              uses: actions/setup-node@v4
+              with:
+                  node-version: 22.x
+
+            - name: Shellcheck
+              # -x follows bootstrap.sh into bootstrap-validators.sh, which it sources.
+              run: shellcheck -x deploy/vm/fleetbase-deploy deploy/vm/bootstrap.sh deploy/vm/bootstrap-validators.sh deploy/vm/bao-agent/apply-fleetbase.sh
+
+            - name: Run Tests
+              run: node --test --test-timeout=120000 'ci/**/*.test.mjs' 'deploy/**/*.test.mjs'

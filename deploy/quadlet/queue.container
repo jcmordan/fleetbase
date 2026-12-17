@@ -1,0 +1,27 @@
+# Queue worker for the Fleetbase stack: the API image running `php artisan queue:work`.
+# No Image= here: fleetbase-deploy writes queue.container.d/10-image.conf with the same digest as
+# application (see application.container). Not published.
+# Restart=always: `php artisan queue:restart`, which api/deploy.sh runs, makes the worker exit 0,
+# and Restart=on-failure would leave it stopped.
+
+[Unit]
+Description=Fleetbase queue worker
+Wants=mysql.service redis.service mailpit.service
+After=mysql.service redis.service mailpit.service
+
+[Container]
+ContainerName=queue
+Pull=never
+Network=fleetbase.network
+EnvironmentFile=/etc/fleetbase/api-common.env
+EnvironmentFile=/etc/fleetbase/env/api.env
+Volume=api-extensions.volume:/fleetbase/api/extensions
+Volume=storage-app.volume:/fleetbase/api/storage/app
+Exec=php artisan queue:work
+
+[Service]
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,4 @@
+# The database volume. A named volume, created empty on the first start; the MySQL image then
+# initialises it and runs the init scripts of /etc/fleetbase/mysql-initdb.d (mysql.container).
+[Volume]
+VolumeName=fleetbase-mysql-data
