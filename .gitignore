@@ -39,3 +39,7 @@ builds/osx/frankenphp
 *.dll
 *.so
 *.dylib
+# grooming and feature handoffs (local only)
+.handoffs/
+# Claude Code agent worktrees (local only)
+.claude/worktrees/
