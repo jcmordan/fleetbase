@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bootstrap.sh uat --jenkins-ip <ipv4> --authorized-key <file> --tunnel-id <uuid>
+# bootstrap.sh uat --jenkins-ip <ipv4 of the CI host> --authorized-key <file> --tunnel-id <uuid>
 #              --console-host <host> --api-host <host> --socket-host <host>
 #              --mysql-image <ref@sha256:...> --redis-image <ref@sha256:...>
 #              --mailpit-image <ref@sha256:...> --cloudflared-image <ref@sha256:...>
@@ -371,7 +371,7 @@ peek_unit_dir() {
 
 validate_all() {
   [ "$ENV_NAME" = uat ] || die_usage "environment must be uat, got: '$ENV_NAME'"
-  [ -n "$JENKINS_IP" ] || die_usage "--jenkins-ip <ipv4> is required (the NAS that runs the Jenkins agents)"
+  [ -n "$JENKINS_IP" ] || die_usage "--jenkins-ip <ipv4> is required (the CI host, the only address the deploy key is accepted from)"
   validate_ipv4 "$JENKINS_IP"
   validate_key
   [ -n "$TUNNEL_ID" ] || die_usage "--tunnel-id <uuid> is required"
