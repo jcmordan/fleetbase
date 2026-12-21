@@ -1,0 +1,799 @@
+#!/bin/bash
+# fleetbase-deploy: the SSH forced command of the fleetbase user. Jenkins can only ask for
+#   deploy uat <api-digest> <console-digest> <socket-digest> <bundle-digest> | status | health | rollback
+# and the request arrives in $SSH_ORIGINAL_COMMAND, never in argv. The input is validated before any
+# tool runs: charset [a-z0-9: ], at most 320 bytes, no globbing, no eval.
+#
+# Exit codes: 0 ok, 1 unhealthy / incomplete / unexpected error, 2 refused (input, environment, registry
+# file, root), 3 lock not taken in time, 4 failure before any restart (env not rendered, disk, pull,
+# labels, bundle, drift, dependencies), 5 health failed after a deploy (the new version is left in
+# place), 6 never emitted on this host, 7 rollback with no previous version, 8 migration failed or timed
+# out (nothing was restarted).
+# Messages go to stderr prefixed "fleetbase-deploy: ", stdout carries results only. Podman's stderr and
+# the migration output go to the journal, one line each (`journalctl -t fleetbase-deploy`), not the client.
+#
+# No verb ever starts, stops or restarts cloudflared, mysql or redis: a deploy only `start`s the
+# dependency units (a no-op on a running unit) and restarts application, queue, scheduler, console
+# and socket.
+#
+# Test overrides (sshd passes no client environment): FLEETBASE_CONFIG_DIR, FLEETBASE_STATE_DIR,
+# FLEETBASE_DATA_DIR, FLEETBASE_QUADLET_DIR, FLEETBASE_LOCK_FILE, FLEETBASE_LOCK_WAIT,
+# FLEETBASE_HEALTH_RETRIES, FLEETBASE_HEALTH_DELAY, FLEETBASE_BUNDLE_MAX_BYTES (default 64 MiB),
+# FLEETBASE_MIN_FREE_KB, FLEETBASE_MIGRATE_TIMEOUT.
+set -u -f
+set -o pipefail
+umask 022
+LC_ALL=C
+export LC_ALL
+
+CONFIG_DIR="${FLEETBASE_CONFIG_DIR:-/etc/fleetbase}"
+STATE_DIR="${FLEETBASE_STATE_DIR:-/var/lib/fleetbase/state}"
+# The filesystem `df` is asked about before a pull.
+DATA_DIR="${FLEETBASE_DATA_DIR:-/var/lib/fleetbase}"
+# Default set by check_not_root: /etc/containers/systemd/users/<uid>, where bootstrap installs the units.
+QUADLET_DIR="${FLEETBASE_QUADLET_DIR:-}"
+# The stack user's config and data homes, also set by check_not_root.
+CONFIG_HOME=""
+DATA_HOME=""
+LOCK_FILE="${FLEETBASE_LOCK_FILE:-$STATE_DIR/deploy.lock}"
+LOCK_WAIT="${FLEETBASE_LOCK_WAIT:-300}"
+HEALTH_RETRIES="${FLEETBASE_HEALTH_RETRIES:-60}"
+HEALTH_DELAY="${FLEETBASE_HEALTH_DELAY:-5}"
+BUNDLE_MAX_BYTES="${FLEETBASE_BUNDLE_MAX_BYTES:-67108864}"
+MIN_FREE_KB="${FLEETBASE_MIN_FREE_KB:-10485760}"
+MIGRATE_TIMEOUT="${FLEETBASE_MIGRATE_TIMEOUT:-1800}"
+
+# REGISTRY, API_REF, CONSOLE_REF, SOCKET_REF and BUNDLE_REF are set by load_registry.
+# All three are pinned to the API digest.
+API_UNITS="application queue scheduler"
+PINNED_UNITS="application queue scheduler console socket"
+DEP_UNITS="fleetbase-network.service mysql-data-volume.service api-extensions-volume.service storage-app-volume.service redis.service mailpit.service mysql.service"
+# The services Quadlet generates from the installed units.
+STACK_SERVICES="application queue scheduler console socket mysql redis mailpit cloudflared fleetbase-network mysql-data-volume api-extensions-volume storage-app-volume"
+AUTH_FILE="$CONFIG_DIR/registry/auth.json"
+BUNDLES_DIR="$STATE_DIR/bundles"
+MIGRATE_NAME="fleetbase-migrate"
+NETWORK_NAME="fleetbase"
+MAX_INPUT_BYTES=320
+DIGEST_RE='^sha256:[a-f0-9]{64}$'
+
+# Set by parse_input.
+VERB=""
+TARGET_ENV=""
+API_DIGEST=""
+CONSOLE_DIGEST=""
+SOCKET_DIGEST=""
+BUNDLE_DIGEST=""
+# Set by later steps.
+HOST_ENV=""
+LOGMSG=""
+LOGNAME_VERB=""
+BUNDLE_DIR=""
+CLEANUP_DIR=""
+FAILED_PROBES=""
+
+finish() {
+  local rc=$?
+  local msg
+  if [ -n "$CLEANUP_DIR" ]; then rm -rf "$CLEANUP_DIR" "$CLEANUP_DIR.tar"; fi
+  if [ -n "$LOGMSG" ]; then
+    msg=$LOGMSG
+  elif [ "$rc" -eq 0 ]; then
+    msg="$LOGNAME_VERB ok"
+  else
+    msg="$LOGNAME_VERB failed (exit $rc)"
+  fi
+  logger -t fleetbase-deploy -- "$msg" >/dev/null 2>&1 || true
+}
+trap finish EXIT
+
+die() {
+  local code=$1
+  shift
+  printf 'fleetbase-deploy: %s\n' "$*" >&2
+  exit "$code"
+}
+
+refuse() { die 2 "refused: $*"; }
+
+reject_input() {
+  LOGMSG="refused input (${#cmd} bytes)"
+  die 2 "refused: invalid command"
+}
+
+# ---- input: everything outside is parsed once, here ----
+
+is_digest() { [[ ${1-} =~ $DIGEST_RE ]]; }
+
+parse_input() {
+  cmd=${SSH_ORIGINAL_COMMAND-}
+  [ "${#cmd}" -le "$MAX_INPUT_BYTES" ] || reject_input
+  case $cmd in
+    '' | *[!a-z0-9:\ ]*) reject_input ;;
+  esac
+  # shellcheck disable=SC2086  # intentional word splitting; globbing is off (set -f)
+  set -- $cmd
+  VERB=${1-}
+  case $VERB in
+    status | health | rollback) [ $# -eq 1 ] || reject_input ;;
+    deploy) parse_deploy "$@" ;;
+    *) reject_input ;;
+  esac
+  LOGNAME_VERB=$VERB${TARGET_ENV:+ $TARGET_ENV}
+}
+
+parse_deploy() {
+  [ $# -eq 6 ] && [ "$2" = uat ] || reject_input
+  TARGET_ENV=$2
+  if ! is_digest "$3" || ! is_digest "$4" || ! is_digest "$5" || ! is_digest "$6"; then reject_input; fi
+  API_DIGEST=$3
+  CONSOLE_DIGEST=$4
+  SOCKET_DIGEST=$5
+  BUNDLE_DIGEST=$6
+}
+
+check_not_root() {
+  local uid
+  uid=$(id -u) || die 1 "cannot determine the user id"
+  [ "$uid" -ne 0 ] || refuse "run as fleetbase, not root"
+  : "${XDG_RUNTIME_DIR:=/run/user/$uid}"
+  export XDG_RUNTIME_DIR
+  : "${QUADLET_DIR:=/etc/containers/systemd/users/$uid}"
+  CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME:-/var/lib/fleetbase}/.config}"
+  DATA_HOME="${XDG_DATA_HOME:-${HOME:-/var/lib/fleetbase}/.local/share}"
+}
+
+check_overrides() {
+  local value
+  for value in "$LOCK_WAIT" "$HEALTH_RETRIES" "$HEALTH_DELAY" "$BUNDLE_MAX_BYTES" "$MIN_FREE_KB" "$MIGRATE_TIMEOUT"; do
+    [[ $value =~ ^[0-9]+$ ]] || die 1 "a FLEETBASE_* setting is not a number: $value"
+  done
+}
+
+# A tripwire for drift, not a boundary: the stack user runs its own user manager and can always change
+# what it runs (the boundary is this forced command). Quadlet reads the user's own directories before
+# QUADLET_DIR, so a file in one would replace or change the root-owned units: a deploy or rollback
+# refuses while either holds anything. The same for a unit file or drop-in directory of a stack
+# service in the user's systemd directories, which override or extend what Quadlet generates
+# (transient/ is left alone: Podman's health checks use it).
+refuse_shadowing_units() {
+  local dir entries service
+  for dir in "$CONFIG_HOME/containers/systemd" "$XDG_RUNTIME_DIR/containers/systemd"; do
+    if [ ! -e "$dir" ] && [ ! -L "$dir" ]; then continue; fi
+    entries=$(ls -A "$dir") || die 4 "cannot read $dir"
+    [ -z "$entries" ] || die 4 "$dir holds Quadlet files that would override the installed units: remove them"
+  done
+  for dir in "$CONFIG_HOME/systemd/user" "$DATA_HOME/systemd/user" \
+    "$XDG_RUNTIME_DIR/systemd/user" "$XDG_RUNTIME_DIR/systemd/user.control"; do
+    for service in $STACK_SERVICES; do
+      if [ -e "$dir/$service.service" ] || [ -L "$dir/$service.service" ] ||
+        [ -e "$dir/$service.service.d" ] || [ -L "$dir/$service.service.d" ]; then
+        die 4 "$dir has $service.service or $service.service.d, which would override the installed units: remove it"
+      fi
+    done
+  done
+}
+
+load_host_env() {
+  local file="$CONFIG_DIR/environment"
+  [ -r "$file" ] || refuse "no environment file $file"
+  read -r HOST_ENV <"$file" || true
+  [ "$HOST_ENV" = "$TARGET_ENV" ] || refuse "this host is $HOST_ENV, not $TARGET_ENV"
+}
+
+# The registry of the Fleetbase images: one line <host>:<port>, written by bootstrap.sh --registry.
+load_registry() {
+  local file="$CONFIG_DIR/image-registry" re='^[a-z0-9]([a-z0-9.-]*[a-z0-9])?:[1-9][0-9]{0,4}$'
+  [ -r "$file" ] || refuse "no registry file $file"
+  { [ "$(grep -c '' "$file")" = 1 ] && read -r REGISTRY <"$file" && [[ $REGISTRY =~ $re ]] &&
+    [ "${REGISTRY##*:}" -le 65535 ]; } || refuse "$file must hold one line <host>:<port>"
+  API_REF="$REGISTRY/fleetbase-api" CONSOLE_REF="$REGISTRY/fleetbase-console"
+  SOCKET_REF="$REGISTRY/fleetbase-socket" BUNDLE_REF="$REGISTRY/fleetbase-deploy-bundle"
+}
+
+with_lock() {
+  mkdir -p "$STATE_DIR" || die 1 "cannot create $STATE_DIR"
+  exec 9>"$LOCK_FILE" || die 1 "cannot open the lock file"
+  flock -w "$LOCK_WAIT" 9 || die 3 "another deploy holds the lock"
+}
+
+# ---- rendered env files: written by apply-fleetbase.sh, only read here ----
+
+env_not_rendered() { die 4 "env not rendered: $1: $2"; }
+
+# The keys a promoted env file must define, from the Bao Agent templates (apply-fleetbase.sh).
+required_keys() {
+  case $1 in
+    api) echo "APP_KEY APP_URL CONSOLE_HOST SESSION_DOMAIN DATABASE_URL SOCKETCLUSTER_AUTH_KEY SOCKETCLUSTER_ORIGIN" ;;
+    mysql) echo "MYSQL_ROOT_PASSWORD MYSQL_PASSWORD" ;;
+    socket) echo "SOCKETCLUSTER_AUTH_KEY SOCKETCLUSTER_OPTIONS" ;;
+    cloudflared) echo "TUNNEL_TOKEN" ;;
+  esac
+}
+
+# Checks one promoted env file: the stamp is the KV version of registry/kv_version, and every key has
+# a value. Values are never printed.
+check_env_file() {
+  local file="$CONFIG_DIR/env/$1.env" first key line
+  first=$(head -n 1 "$file")
+  [[ $first =~ ^FLEETBASE_KV_VERSION=[0-9]+$ ]] ||
+    env_not_rendered "$file" "the first line is not FLEETBASE_KV_VERSION=<n>"
+  [ "${first#FLEETBASE_KV_VERSION=}" = "$2" ] || env_not_rendered "$file" "mixed KV versions"
+  for key in $(required_keys "$1"); do
+    line=$(grep -m1 "^$key=" "$file") || env_not_rendered "$file" "key $key is missing"
+    [ -n "${line#*=}" ] || env_not_rendered "$file" "key $key has no value"
+  done
+}
+
+check_env_rendered() {
+  local rel path kv name
+  for rel in api-common.env env/api.env env/mysql.env env/socket.env env/cloudflared.env registry/auth.json registry/kv_version; do
+    path="$CONFIG_DIR/$rel"
+    [ -r "$path" ] || env_not_rendered "$path" "missing or not readable"
+    [ -s "$path" ] || env_not_rendered "$path" "empty"
+  done
+  path="$CONFIG_DIR/registry/kv_version"
+  kv=$(head -n 1 "$path")
+  [[ $kv =~ ^[0-9]+$ ]] || env_not_rendered "$path" "not a version number"
+  [ "$(grep -c '' "$path")" = 1 ] || env_not_rendered "$path" "not a single line"
+  for name in api mysql socket cloudflared; do
+    check_env_file "$name" "$kv"
+  done
+}
+
+# ---- state: drop-ins and links ----
+
+dropin_file() { printf '%s/%s.container.d/10-image.conf%s' "$QUADLET_DIR" "$1" "${2-}"; }
+
+dropin_text() { printf '[Container]\nImage=%s\n' "$1"; }
+
+# The repository (without digest) a pinned unit runs.
+unit_ref() {
+  case $1 in
+    application | queue | scheduler) printf '%s' "$API_REF" ;;
+    console) printf '%s' "$CONSOLE_REF" ;;
+    socket) printf '%s' "$SOCKET_REF" ;;
+  esac
+}
+
+# The digest a pinned unit runs this deploy.
+unit_digest() {
+  case $1 in
+    application | queue | scheduler) printf '%s' "$API_DIGEST" ;;
+    console) printf '%s' "$CONSOLE_DIGEST" ;;
+    socket) printf '%s' "$SOCKET_DIGEST" ;;
+  esac
+}
+
+# ---- podman: stdout passes through, stderr goes to the journal ----
+
+# Every podman call of this script goes through this function, but the migration one-shot (timeout
+# starts a binary, not a function). Its stderr is never discarded and never sent to the client: each line
+# goes to the journal, tagged with the subcommand, so a failure names its cause there. The warn level
+# (no secret: the auth file is only named) is pinned so the stack user's containers.conf cannot turn
+# debug logging (request headers) on. The exit status is podman's (pipefail; the journal side always
+# succeeds), and the journal side does not hold fd 3, so a $(podman ...) ends when podman does.
+# shellcheck disable=SC2032  # run_migrations starts the podman binary through timeout on purpose
+podman() {
+  local sub=$1
+  { command podman --log-level=warn "$@" 2>&1 1>&3 3>&- | journal_lines "podman $sub" 3>&-; } 3>&1
+}
+
+# journal_lines <prefix>: one journal line per line of stdin.
+journal_lines() {
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    logger -t fleetbase-deploy -- "$1: $line" >/dev/null 2>&1 || true
+  done
+}
+
+# ---- deploy: disk, pull, verify, unpack, check ----
+
+check_free_disk() {
+  local avail
+  avail=$(df -Pk "$DATA_DIR" | awk 'NR == 2 { print $4 }') || avail=""
+  [[ $avail =~ ^[0-9]+$ ]] || die 4 "cannot read the free disk space of $DATA_DIR: nothing pulled"
+  [ "$avail" -ge "$MIN_FREE_KB" ] ||
+    die 4 "less than 10 GiB free on /var/lib/fleetbase ($avail KiB): nothing pulled"
+}
+
+# --quiet: no progress lines, so only errors reach the journal.
+pull_image() {
+  podman pull --quiet --authfile "$AUTH_FILE" "$1" >/dev/null ||
+    die 4 "pull failed for $1 (podman's error: journalctl -t fleetbase-deploy)"
+}
+
+image_revision() {
+  local rev
+  rev=$(podman image inspect --format '{{ index .Labels "org.opencontainers.image.revision" }}' "$1") || rev=""
+  [ "$rev" != "<no value>" ] || rev=""
+  printf '%s' "$rev"
+}
+
+verify_revisions() {
+  local api console socket bundle
+  api=$(image_revision "$API_REF@$API_DIGEST")
+  console=$(image_revision "$CONSOLE_REF@$CONSOLE_DIGEST")
+  socket=$(image_revision "$SOCKET_REF@$SOCKET_DIGEST")
+  bundle=$(image_revision "$BUNDLE_REF@$BUNDLE_DIGEST")
+  if [ -z "$api" ] || [ -z "$console" ] || [ -z "$socket" ] || [ -z "$bundle" ]; then
+    die 4 "an image has no org.opencontainers.image.revision label"
+  fi
+  if [ "$api" != "$console" ] || [ "$api" != "$socket" ] || [ "$api" != "$bundle" ]; then
+    die 4 "revision labels differ: api $api, console $console, socket $socket, bundle $bundle"
+  fi
+}
+
+# Exports the image into <dir>.tar, capped at BUNDLE_MAX_BYTES (one byte more is read, to tell a
+# bundle at the cap from one above it), then unpacks it without trusting owners or modes.
+unpack_image() {
+  local cid size tarball="$2.tar" rc=0
+  cid=$(podman create "$1" /none) || return 1
+  podman export "$cid" | head -c "$((BUNDLE_MAX_BYTES + 1))" >"$tarball" || rc=1
+  podman rm "$cid" >/dev/null || true
+  size=$(wc -c <"$tarball")
+  [ "$size" -le "$BUNDLE_MAX_BYTES" ] || die 4 "the bundle is larger than $BUNDLE_MAX_BYTES bytes"
+  [ "$rc" -eq 0 ] || return 1
+  refuse_unsafe_listing "$tarball" || return 1
+  tar -x --no-same-owner --no-same-permissions -C "$2" -f "$tarball" || return 1
+  rm -f "$tarball"
+}
+
+# Reads the archive listing before anything is extracted: the first character of each line is the
+# entry type, and only regular files (-) and directories (d) are allowed. A directory mode cannot
+# hide an entry from a listing, unlike from a scan of the unpacked tree.
+refuse_unsafe_listing() {
+  local listing line
+  listing=$(tar -tvf "$1") || return 1
+  while IFS= read -r line; do
+    case $line in
+      '' | -* | d*) ;;
+      h*) die 4 "the bundle has a hard-linked file" ;;
+      *) die 4 "the bundle has an entry that is not a regular file or directory" ;;
+    esac
+  done <<<"$listing"
+}
+
+# The same rule on the unpacked tree, run after the modes are fixed so every directory can be read;
+# a scan that cannot finish refuses the bundle. Also covers a bundle directory unpacked earlier.
+refuse_unsafe_entries() {
+  local odd linked
+  odd=$(find "$1" ! -type f ! -type d -print -quit) || die 4 "cannot scan the bundle"
+  [ -z "$odd" ] || die 4 "the bundle has an entry that is not a regular file or directory"
+  linked=$(find "$1" -type f -links +1 -print -quit) || die 4 "cannot scan the bundle"
+  [ -z "$linked" ] || die 4 "the bundle has a hard-linked file"
+}
+
+# compare_dir <bundle> <directory in the bundle> <installed directory>: every regular file of the
+# bundle directory must equal the installed one of the same name.
+compare_dir() {
+  local file name
+  set +f # globbing on for this loop only; the patterns below are our own
+  for file in "$1/$2"/* "$1/$2"/.[!.]*; do
+    if [ ! -f "$file" ] || [ -L "$file" ]; then continue; fi
+    name=${file##*/}
+    cmp -s "$file" "$3/$name" ||
+      die 4 "$2/$name in the bundle differs from the installed copy: run bootstrap.sh from this commit"
+  done
+  set -f
+}
+
+check_bundle() {
+  local path
+  for path in deploy/quadlet deploy/env docker-entrypoint-initdb.d; do
+    if [ ! -d "$1/$path" ] || [ -L "$1/$path" ]; then die 4 "the bundle is missing $path"; fi
+  done
+  compare_dir "$1" deploy/quadlet "$QUADLET_DIR"
+  cmp -s "$1/deploy/env/api-common.env" "$CONFIG_DIR/api-common.env" ||
+    die 4 "deploy/env/api-common.env in the bundle differs from the installed copy: run bootstrap.sh from this commit"
+  compare_dir "$1" docker-entrypoint-initdb.d "$CONFIG_DIR/mysql-initdb.d"
+}
+
+# Unpacks into <hex>.tmp, checks, then renames, so a bundle directory is always complete.
+prepare_bundle() {
+  BUNDLE_DIR="$BUNDLES_DIR/${BUNDLE_DIGEST#sha256:}"
+  local tmp="$BUNDLE_DIR.tmp"
+  if [ -d "$BUNDLE_DIR" ]; then
+    refuse_unsafe_entries "$BUNDLE_DIR"
+    check_bundle "$BUNDLE_DIR"
+    return 0
+  fi
+  CLEANUP_DIR=$tmp
+  rm -rf "$tmp" "$tmp.tar"
+  mkdir -p "$tmp" || die 1 "cannot create $tmp"
+  unpack_image "$BUNDLE_REF@$BUNDLE_DIGEST" "$tmp" || die 4 "cannot unpack the bundle $BUNDLE_DIGEST"
+  chmod -R u+rwX,go+rX,go-w "$tmp" || die 1 "cannot set permissions on the bundle"
+  refuse_unsafe_entries "$tmp"
+  check_bundle "$tmp"
+  mv "$tmp" "$BUNDLE_DIR" || die 1 "cannot move the bundle into place"
+  CLEANUP_DIR=""
+}
+
+# ---- deploy: dependencies and migrations ----
+
+# `start` on a running unit does nothing, so a deploy never touches a healthy mysql or redis (MainPID
+# unchanged); on the first deploy it creates the network and volumes and blocks until MySQL and Redis
+# are healthy (Notify=healthy).
+start_dependencies() {
+  local unit failed="" start_failed=0
+  systemctl --user daemon-reload || die 4 "dependencies did not start: daemon-reload failed"
+  # shellcheck disable=SC2086  # one unit per word; globbing is off (set -f)
+  systemctl --user start $DEP_UNITS || start_failed=1
+  for unit in redis.service mailpit.service mysql.service; do
+    [ "$(systemctl --user is-active "$unit")" = active ] || failed="$failed $unit"
+  done
+  # A failed start with all three active names a volume or the network: report every unit asked for.
+  if [ "$start_failed" = 1 ] && [ -z "$failed" ]; then failed=" $DEP_UNITS"; fi
+  [ -z "$failed" ] || die 4 "dependencies did not start:$failed"
+}
+
+# Runs api/deploy.sh (migrations, sandbox migrations, seed, permissions) once, in a one-shot container
+# of the new API image, before any long-running container is touched. The container's output goes to
+# the journal, never to the client. On the first deploy it also seeds the empty extensions and storage
+# volumes (copy-up). It runs on every deploy, also when the digests are already current.
+run_migrations() {
+  local rc=0 started=$SECONDS
+  podman rm -f "$MIGRATE_NAME" >/dev/null 2>&1 || true
+  # shellcheck disable=SC2033  # timeout starts the podman binary, not the wrapper function above
+  timeout --kill-after=30s "$MIGRATE_TIMEOUT" \
+    podman run --rm --name "$MIGRATE_NAME" --pull=never \
+    --network "$NETWORK_NAME" \
+    --env-file "$CONFIG_DIR/api-common.env" \
+    --env-file "$CONFIG_DIR/env/api.env" \
+    --volume fleetbase-api-extensions:/fleetbase/api/extensions \
+    --volume fleetbase-storage-app:/fleetbase/api/storage/app \
+    --stop-timeout 30 \
+    "$API_REF@$API_DIGEST" sh ./deploy.sh 2>&1 | journal_lines migrate || rc=$?
+  [ "$rc" -eq 0 ] && return 0
+  # The container may outlive a client that died (out-of-memory kill, lost connection): remove it on every
+  # failure. The code only picks the message: 124 at the limit, 137 after it (--kill-after SIGKILLed the client).
+  podman rm -f "$MIGRATE_NAME" >/dev/null 2>&1 || true
+  if [ "$rc" -eq 124 ] || { [ "$rc" -eq 137 ] && [ $((SECONDS - started)) -ge "$MIGRATE_TIMEOUT" ]; }; then
+    die 8 "migration timed out after $MIGRATE_TIMEOUT s; nothing was restarted"
+  fi
+  die 8 "migration failed (deploy.sh exit $rc); nothing was restarted"
+}
+
+# ---- deploy: switch the pins ----
+
+dropin_matches() {
+  [ -f "$(dropin_file "$1")" ] && [ "$(cat "$(dropin_file "$1")")" = "$(dropin_text "$2")" ]
+}
+
+already_current() {
+  local unit
+  for unit in $PINNED_UNITS; do
+    dropin_matches "$unit" "$(unit_ref "$unit")@$(unit_digest "$unit")" || return 1
+  done
+  [ "$(readlink "$STATE_DIR/current" 2>/dev/null)" = "$BUNDLE_DIR" ]
+}
+
+# Every new drop-in is written to <file>.new before any pin changes, so a full disk fails the deploy
+# with the old pins all in place (a leftover .new is overwritten by the next deploy; Quadlet ignores it).
+stage_dropins() {
+  local unit file
+  for unit in $PINNED_UNITS; do
+    file=$(dropin_file "$unit")
+    mkdir -p "$(dirname "$file")" || die 1 "cannot create the drop-in directory for $unit"
+    dropin_text "$(unit_ref "$unit")@$(unit_digest "$unit")" >"$file.new" || die 1 "cannot write the drop-in for $unit"
+  done
+}
+
+# Renames only: the current drop-in becomes .prev, the staged one takes its place.
+rotate_dropin() {
+  local file
+  file=$(dropin_file "$1")
+  if [ -f "$file" ]; then mv -f "$file" "$file.prev" || die 1 "cannot keep the previous drop-in of $1"; fi
+  mv -f "$file.new" "$file" || die 1 "cannot install the drop-in for $1"
+}
+
+rotate_links() {
+  local old
+  old=$(readlink "$STATE_DIR/current" 2>/dev/null) || old=""
+  if [ -n "$old" ]; then
+    ln -sfn "$old" "$STATE_DIR/previous" || die 1 "cannot set the previous link"
+  else
+    rm -f "$STATE_DIR/previous"
+  fi
+  ln -sfn "$BUNDLE_DIR" "$STATE_DIR/current" || die 1 "cannot set the current link"
+}
+
+# HUP, INT and TERM are ignored during the renames and links: a signal between two would leave a mix of
+# old and new pins. Residual risk: power loss, SIGKILL or the OOM killer inside the switch (a new deploy
+# repairs the mix).
+rotate_pins() {
+  local unit
+  stage_dropins
+  trap '' HUP INT TERM
+  for unit in $PINNED_UNITS; do rotate_dropin "$unit"; done
+  rotate_links
+  trap - HUP INT TERM
+}
+
+# ---- restart and health ----
+
+restart_stack() {
+  local unit units=""
+  for unit in $PINNED_UNITS; do units="$units $unit.service"; done
+  systemctl --user daemon-reload || return 1
+  # shellcheck disable=SC2086  # one unit per word; globbing is off (set -f)
+  systemctl --user restart $units
+}
+
+# dropin_digest <unit> [suffix]: the digest a unit's drop-in (or its .prev) pins.
+dropin_digest() {
+  local line
+  line=$(grep '^Image=' "$(dropin_file "$1" "${2-}")" 2>/dev/null) || return 1
+  printf '%s' "${line##*@}"
+}
+
+container_digest() {
+  local out image
+  out=$(podman container inspect --format '{{.State.Running}} {{.ImageName}}' "$1") || return 1
+  [ "${out%% *}" = true ] || return 1
+  image=${out#* }
+  is_digest "${image##*@}" || return 1
+  printf '%s' "${image##*@}"
+}
+
+# ---- probes (each prints nothing; probe_once collects the names of the failed ones) ----
+
+# The running containers must be the pinned images, so a process squatting a loopback port while a
+# container is down cannot pass for it.
+probe_pins() {
+  local unit want out
+  for unit in $PINNED_UNITS; do
+    want=$(dropin_digest "$unit") || return 1
+    out=$(podman container inspect --format '{{.State.Running}} {{.ImageName}}' "$unit") || return 1
+    [ "$out" = "true $(unit_ref "$unit")@$want" ] || return 1
+  done
+}
+
+probe_api() {
+  local body
+  body=$(curl -fsS --max-time 10 http://127.0.0.1:18000/health 2>/dev/null) || return 1
+  [[ $body == *'"status":"ok"'* ]]
+}
+
+probe_console() { curl -fsS --max-time 10 -o /dev/null http://127.0.0.1:18001/ >/dev/null 2>&1; }
+
+probe_socket() { curl -fsS --max-time 10 -o /dev/null http://127.0.0.1:18002/health-check >/dev/null 2>&1; }
+
+probe_mysql() { podman exec mysql mysqladmin ping -h 127.0.0.1 --silent >/dev/null; }
+
+probe_redis() {
+  local out
+  out=$(podman exec redis redis-cli ping) || return 1
+  [ "$out" = PONG ]
+}
+
+# Runs every probe (none stops the others) and leaves the names of the failed ones, comma-separated,
+# in FAILED_PROBES. cloudflared is never probed: the probes are local.
+probe_once() {
+  local name
+  FAILED_PROBES=""
+  for name in pins api console socket mysql redis; do
+    "probe_$name" || FAILED_PROBES="${FAILED_PROBES:+$FAILED_PROBES,}$name"
+  done
+  [ -z "$FAILED_PROBES" ]
+}
+
+wait_healthy() {
+  local i=0
+  while [ "$i" -lt "$HEALTH_RETRIES" ]; do
+    probe_once && return 0
+    i=$((i + 1))
+    if [ "$i" -lt "$HEALTH_RETRIES" ] && [ "$HEALTH_DELAY" != 0 ]; then sleep "$HEALTH_DELAY"; fi
+  done
+  return 1
+}
+
+print_target() {
+  local link
+  printf 'api %s\n' "$(dropin_digest application)"
+  printf 'console %s\n' "$(dropin_digest console)"
+  printf 'socket %s\n' "$(dropin_digest socket)"
+  link=$(readlink "$STATE_DIR/current")
+  printf 'bundle sha256:%s\n' "${link##*/}"
+}
+
+cmd_deploy() {
+  refuse_shadowing_units
+  check_env_rendered
+  check_free_disk
+  mkdir -p "$BUNDLES_DIR" || die 1 "cannot create $BUNDLES_DIR"
+  pull_image "$API_REF@$API_DIGEST"
+  pull_image "$CONSOLE_REF@$CONSOLE_DIGEST"
+  pull_image "$SOCKET_REF@$SOCKET_DIGEST"
+  pull_image "$BUNDLE_REF@$BUNDLE_DIGEST"
+  verify_revisions
+  prepare_bundle
+  start_dependencies
+  run_migrations
+  if ! already_current; then rotate_pins; fi
+  if restart_stack && wait_healthy; then
+    prune
+    print_target
+    return 0
+  fi
+  die 5 "health check failed; the new version is left in place"
+}
+
+# ---- rollback ----
+
+has_previous() {
+  local unit
+  [ -L "$STATE_DIR/previous" ] || return 1
+  for unit in $PINNED_UNITS; do
+    [ -f "$(dropin_file "$unit" .prev)" ] || return 1
+  done
+}
+
+# The previous images must be on the VM before any file is touched: pull what prune already removed.
+ensure_previous_images() {
+  local unit digest ref seen=" "
+  for unit in $PINNED_UNITS; do
+    digest=$(dropin_digest "$unit" .prev) || die 4 "cannot read the previous pin of $unit"
+    ref="$(unit_ref "$unit")@$digest"
+    case $seen in *" $ref "*) continue ;; esac
+    seen="$seen$ref "
+    if ! podman image exists "$ref"; then
+      podman pull --quiet --authfile "$AUTH_FILE" "$ref" >/dev/null ||
+        die 4 "previous image $ref is gone from the VM and the registry"
+    fi
+  done
+}
+
+# Puts the .prev drop-ins and the previous link back; a second rollback is then refused. The link is read
+# first, so a failure there changes nothing; HUP, INT and TERM are ignored over the moves, as in rotate_pins.
+restore_previous() {
+  local unit target
+  target=$(readlink "$STATE_DIR/previous") || die 1 "cannot read the previous link"
+  trap '' HUP INT TERM
+  for unit in $PINNED_UNITS; do
+    mv -f "$(dropin_file "$unit" .prev)" "$(dropin_file "$unit")" || die 1 "cannot restore the drop-in of $unit"
+  done
+  ln -sfn "$target" "$STATE_DIR/current" || die 1 "cannot restore the current link"
+  rm -f "$STATE_DIR/previous"
+  trap - HUP INT TERM
+}
+
+# Restores the previous four digests. It never runs migrations and never undoes installed
+# extensions or their data.
+cmd_rollback() {
+  refuse_shadowing_units
+  has_previous || die 7 "refused: no previous version"
+  ensure_previous_images
+  restore_previous
+  if ! restart_stack || ! wait_healthy; then die 1 "health check failed after the rollback"; fi
+  print_target
+}
+
+# ---- prune: keep the current and previous images and bundles ----
+
+keep_digests() {
+  local unit suffix file line link keep=" "
+  for unit in $PINNED_UNITS; do
+    for suffix in "" .prev; do
+      file=$(dropin_file "$unit" "$suffix")
+      [ -f "$file" ] || continue
+      line=$(grep '^Image=' "$file") || continue
+      keep="$keep${line##*@} "
+    done
+  done
+  for link in current previous; do
+    file=$(readlink "$STATE_DIR/$link" 2>/dev/null) || continue
+    keep="${keep}sha256:${file##*/} "
+  done
+  printf '%s' "$keep"
+}
+
+# Removes a Fleetbase image that no drop-in and no bundle link names. The images of the four
+# repositories only, one by name: `podman image prune` would also remove untagged third-party images.
+prune_images() {
+  local keep image
+  keep=$(keep_digests)
+  # shellcheck disable=SC2046  # one image per word; globbing is off (set -f)
+  for image in $(podman images --format '{{.Repository}}@{{.Digest}}'); do
+    case $image in
+      "$API_REF@"* | "$CONSOLE_REF@"* | "$SOCKET_REF@"* | "$BUNDLE_REF@"*)
+        case $keep in
+          *" ${image##*@} "*) ;;
+          *) podman rmi "$image" >/dev/null || echo "fleetbase-deploy: could not remove $image" >&2 ;;
+        esac
+        ;;
+    esac
+  done
+}
+
+prune_bundle_dirs() {
+  local keep path name
+  keep=$(keep_digests)
+  set +f # globbing on for this loop only; the patterns below are our own
+  for path in "$BUNDLES_DIR"/* "$BUNDLES_DIR"/.[!.]*; do
+    [ -e "$path" ] || continue
+    name=${path##*/}
+    case $keep in
+      *" sha256:$name "*) ;;
+      *) rm -rf "${BUNDLES_DIR:?}/$name" ;;
+    esac
+  done
+  set -f
+}
+
+# After a healthy deploy only. Nothing else is touched: no micro-erp image or container, no volume.
+prune() {
+  prune_images
+  prune_bundle_dirs
+}
+
+# ---- status and health ----
+
+# The API digest, when application, queue and scheduler all run and share one digest.
+api_digest_running() {
+  local unit digest first=""
+  for unit in $API_UNITS; do
+    digest=$(container_digest "$unit") || return 1
+    [ -n "$first" ] || first=$digest
+    [ "$digest" = "$first" ] || return 1
+  done
+  printf '%s' "$first"
+}
+
+cmd_status() {
+  local name digest link bad=0
+  if digest=$(api_digest_running); then
+    printf 'api %s\n' "$digest"
+  else
+    printf 'api not-running\n'
+    bad=1
+  fi
+  for name in console socket; do
+    if digest=$(container_digest "$name"); then
+      printf '%s %s\n' "$name" "$digest"
+    else
+      printf '%s not-running\n' "$name"
+      bad=1
+    fi
+  done
+  link=$(readlink "$STATE_DIR/current" 2>/dev/null) || link=""
+  if is_digest "sha256:${link##*/}"; then
+    printf 'bundle sha256:%s\n' "${link##*/}"
+  else
+    printf 'bundle not-running\n'
+    bad=1
+  fi
+  return $bad
+}
+
+cmd_health() {
+  if probe_once; then
+    echo healthy
+  else
+    echo unhealthy
+    echo "fleetbase-deploy: unhealthy: $FAILED_PROBES" >&2
+    return 1
+  fi
+}
+
+main() {
+  parse_input
+  check_not_root
+  check_overrides
+  load_registry
+  case $VERB in
+    status) cmd_status ;;
+    health) cmd_health ;;
+    deploy)
+      load_host_env
+      with_lock
+      cmd_deploy
+      ;;
+    rollback)
+      with_lock
+      cmd_rollback
+      ;;
+  esac
+}
+
+main

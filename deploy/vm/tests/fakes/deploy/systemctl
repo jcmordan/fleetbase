@@ -1,0 +1,46 @@
+#!/bin/bash
+# Fake systemctl --user for the fleetbase-deploy tests. Every call is one line in $STUB_LOG.
+#   start-fail, restart-fail                 make that verb exit 1
+#   fail-reload                              daemon-reload exits 1 from the Nth call on (N is the file's text,
+#                                            empty means every call); calls are counted in reload-count while
+#                                            the file exists
+#   inactive                                 unit names (one per line) that is-active reports as inactive
+#   containers-stale                         a restart does not move the running containers to the new pins
+# A restart makes `container inspect` report each restarted unit as running the image of its drop-in.
+echo "systemctl $*" >> "$STUB_LOG"
+echo "systemctl ${XDG_RUNTIME_DIR:-}" >> "$STUB_DIR/xdg.log"
+if [ "${1:-}" != --user ]; then echo "systemctl stub: not --user: $*" >&2; exit 99; fi
+verb=${2:-}
+shift 2
+case "$verb" in
+  daemon-reload)
+    [ -f "$STUB_DIR/fail-reload" ] || exit 0
+    n=$(cat "$STUB_DIR/reload-count" 2>/dev/null || echo 0)
+    n=$((n + 1))
+    echo "$n" > "$STUB_DIR/reload-count"
+    from=$(cat "$STUB_DIR/fail-reload")
+    [ "$n" -lt "${from:-1}" ]
+    exit
+    ;;
+  start) [ ! -f "$STUB_DIR/start-fail" ]; exit ;;
+  is-active)
+    rc=0
+    for unit in "$@"; do
+      case "$unit" in -*) continue ;; esac
+      if grep -qxF "$unit" "$STUB_DIR/inactive" 2>/dev/null; then echo inactive; rc=3; else echo active; fi
+    done
+    exit "$rc"
+    ;;
+  restart)
+    [ -f "$STUB_DIR/restart-fail" ] && exit 1
+    if [ ! -f "$STUB_DIR/containers-stale" ]; then
+      for s in "$@"; do
+        n=${s%.service}
+        img=$(grep '^Image=' "$FLEETBASE_QUADLET_DIR/$n.container.d/10-image.conf" | cut -d= -f2)
+        echo "true $img" > "$STUB_DIR/container-$n"
+      done
+    fi
+    exit 0
+    ;;
+esac
+exit 0

@@ -1,0 +1,13 @@
+#!/bin/bash
+# timeout wrapper: logs the call, then runs the real timeout ($REAL_TIMEOUT). Without a real one
+# (REAL_TIMEOUT empty) it only drops the options and runs the command, so no time limit applies.
+echo "timeout $*" >> "$STUB_LOG"
+if [ -n "${REAL_TIMEOUT:-}" ]; then exec "$REAL_TIMEOUT" "$@"; fi
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+shift
+exec "$@"

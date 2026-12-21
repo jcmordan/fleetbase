@@ -1,0 +1,42 @@
+# MySQL for the Fleetbase stack: rootless Podman Quadlet for the fleetbase user.
+# Installed by deploy/vm/bootstrap.sh to /etc/containers/systemd/users/<uid of fleetbase>/ (never by a deploy).
+# No Image= here: bootstrap.sh writes mysql.container.d/10-image.conf from --mysql-image, pinned by
+# digest (never :latest).
+# Never published to the host: only containers on the fleetbase network reach it.
+# The image creates the `fleetbase` database and the user `fleetbase` (all rights on it) from the
+# MYSQL_* variables on its first start, then runs /docker-entrypoint-initdb.d, which holds the
+# sandbox database and its grant. The API never connects as root.
+
+[Unit]
+Description=Fleetbase MySQL
+ConditionPathExists=/etc/fleetbase/env/mysql.env
+
+[Container]
+ContainerName=mysql
+Network=fleetbase.network
+Exec=mysqld --skip-log-bin
+# MYSQL_ROOT_PASSWORD and MYSQL_PASSWORD (agent template mysql.env.ctmpl).
+EnvironmentFile=/etc/fleetbase/env/mysql.env
+Environment=MYSQL_DATABASE=fleetbase
+Environment=MYSQL_USER=fleetbase
+# The data volume survives every deploy.
+Volume=mysql-data.volume:/var/lib/mysql
+# Copied from the deploy bundle by bootstrap.sh; a deploy refuses a bundle whose files differ.
+Volume=/etc/fleetbase/mysql-initdb.d:/docker-entrypoint-initdb.d:ro
+# Over TCP: during the entrypoint's --skip-networking initialisation this fails, so the unit is
+# ready only after initialisation.
+HealthCmd=mysqladmin ping -h 127.0.0.1 --silent
+HealthInterval=10s
+HealthTimeout=5s
+HealthRetries=5
+HealthStartPeriod=120s
+# Dependents order after this unit: the unit counts as started once the health check passes.
+Notify=healthy
+
+[Service]
+Restart=on-failure
+RestartSec=5
+TimeoutStartSec=600
+
+[Install]
+WantedBy=default.target

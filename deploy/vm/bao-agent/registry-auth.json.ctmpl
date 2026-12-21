@@ -1,0 +1,11 @@
+{{- /*
+Staged by the Bao Agent as /etc/fleetbase/rendered/registry-auth.json (see agent.hcl), like the
+rest, so it carries the KV version stamp too. apply-fleetbase.sh writes AUTH_JSON, a Podman auth.json,
+to /etc/fleetbase/registry/auth.json (root:fleetbase 0640) in the same generation as everything else.
+The registry in AUTH_JSON is a placeholder here: bootstrap.sh writes its --registry <host:port> there
+when it installs this file.
+*/ -}}
+{{ with secret "kv/data/fleetbase/uat" -}}
+KV_VERSION={{ .Data.metadata.version }}
+AUTH_JSON={"auths":{"@REGISTRY@":{"auth":"{{ printf "fleetbase-pull:%s" .Data.data.registry_pull_password | base64Encode }}"}}}
+{{ end -}}

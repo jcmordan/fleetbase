@@ -1,0 +1,4 @@
+# Uploaded files (api/storage/app) on the VM's local disk. Created empty and seeded by the image's
+# own directory on the first start (copy-up). Never pruned: it holds user data.
+[Volume]
+VolumeName=fleetbase-storage-app

@@ -1,0 +1,21 @@
+#!/bin/bash
+# Fake `getent passwd <user>`: a lookup, so it is not logged (a dry run's call log must stay empty).
+# microerp always exists. fleetbase exists when the test says so ($FAKE_USER_EXISTS), or once the fake
+# useradd has run (its line is in the log).
+[ "${1:-}" = passwd ] || exit 2
+case "${2:-}" in
+  fleetbase)
+    if [ -n "${FAKE_USER_EXISTS:-}" ] || grep -q '^useradd ' "$FAKE_LOG" 2>/dev/null; then
+      uid=${FAKE_FLEETBASE_UID:-1001}
+      echo "fleetbase:x:$uid:$uid:fleetbase stack:${FAKE_USER_HOME:-/var/lib/fleetbase}:/bin/sh"
+      exit 0
+    fi
+    exit 2
+    ;;
+  microerp)
+    uid=${FAKE_MICROERP_UID:-1002}
+    echo "microerp:x:$uid:$uid:micro-erp stack:/var/lib/micro-erp:/bin/sh"
+    exit 0
+    ;;
+esac
+exit 2

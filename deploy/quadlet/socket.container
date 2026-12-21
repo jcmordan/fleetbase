@@ -1,0 +1,27 @@
+# Socket server (SocketCluster) for the Fleetbase stack: rootless Podman Quadlet for the fleetbase
+# user.
+# No Image= here: fleetbase-deploy writes socket.container.d/10-image.conf with the digest it pulled.
+# Wants/After only, never Requires, BindsTo or PartOf (see application.container).
+# Port 8001 (the internal publish endpoint the API calls) is never published to the host.
+
+[Unit]
+Description=Fleetbase socket server
+
+[Container]
+ContainerName=socket
+Pull=never
+Network=fleetbase.network
+# Loopback only: the deploy health probe curls /health-check from the host.
+PublishPort=127.0.0.1:18002:8000
+# SOCKETCLUSTER_AUTH_KEY and SOCKETCLUSTER_OPTIONS (agent template socket.env.ctmpl).
+EnvironmentFile=/etc/fleetbase/env/socket.env
+Environment=SOCKETCLUSTER_AUTH_ENABLED=true
+Environment=SOCKETCLUSTER_AUTH_MODE=log
+Environment=SOCKETCLUSTER_AUTHORIZE_URL=http://application:8000/int/v1/socket/authorize
+
+[Service]
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

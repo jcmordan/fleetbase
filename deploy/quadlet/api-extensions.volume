@@ -1,0 +1,4 @@
+# Registry extensions installed at run time (api/extensions). Created empty and seeded by the
+# image's own directory on the first start (copy-up). Never pruned: it holds installed code.
+[Volume]
+VolumeName=fleetbase-api-extensions

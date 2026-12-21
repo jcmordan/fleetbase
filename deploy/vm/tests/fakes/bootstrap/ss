@@ -1,0 +1,21 @@
+#!/bin/bash
+# Fake `ss -Hltne "sport = :<port>"`. $FAKE_SS_FILE holds `<port> <uid>` lines, one listener each; a
+# queried port with no line has no listener. The line printed has the shape of the real ss output.
+if [ "${1:-}" != -Hltne ]; then
+  echo "ss stub: expected 'ss -Hltne <filter>', got: $*" >&2
+  exit 99
+fi
+shift
+filter="$*"
+case $filter in
+  'sport = :'*) port=${filter#sport = :} ;;
+  *) echo "ss stub: unexpected filter: $filter" >&2; exit 99 ;;
+esac
+echo "ss $port" >> "$FAKE_LOG.lookups"
+[ -n "${FAKE_SS_FILE:-}" ] && [ -f "$FAKE_SS_FILE" ] || exit 0
+while read -r listening uid; do
+  if [ "$listening" = "$port" ]; then
+    printf 'LISTEN 0      4096       127.0.0.1:%s      0.0.0.0:*    users:(("fake",pid=77,fd=3)) uid:%s ino:123456 sk:1 cgroup:/system.slice/fake.service <->\n' "$port" "$uid"
+  fi
+done < "$FAKE_SS_FILE"
+exit 0
