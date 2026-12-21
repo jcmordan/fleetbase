@@ -39,3 +39,5 @@ builds/osx/frankenphp
 *.dll
 *.so
 *.dylib
+# grooming and feature handoffs (local only)
+.handoffs/
