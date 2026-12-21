@@ -22,7 +22,7 @@ export const IMAGES = {
 }
 export const CERT = '-----BEGIN CERTIFICATE-----\nMIIBsample\n-----END CERTIFICATE-----\n'
 export const BAO_ADDR = 'https://bao.example.test:8200'
-// The NAS that runs the Jenkins agents (a documentation address, RFC 5737).
+// The CI host, the only address the deploy key is accepted from (a documentation address, RFC 5737).
 export const JENKINS_IP = '192.0.2.10'
 export const REGISTRY = 'registry.example.internal:5000'
 export const FLEETBASE_UID = '1001'

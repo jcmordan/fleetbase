@@ -129,6 +129,10 @@ describe('arguments', () => {
     })
   }
 
+  test('a missing --jenkins-ip says it is the CI host, the only address the key is accepted from', () => {
+    refusal(withFlag(b.args(), '--jenkins-ip', null), /--jenkins-ip <ipv4> is required \(the CI host, the only address the deploy key is accepted from\)/, {}, 'dry')
+  })
+
   test('the flags of micro-erp that Fleetbase does not have are refused as unknown', () => {
     for (const flag of ['--web-host', '--idp-host', '--keycloak-image', '--idp-seeds', '--ca-cert']) {
       refusal([...b.args(), flag, 'x'], new RegExp(flag), {}, 'dry')
@@ -238,7 +242,7 @@ describe('images', () => {
 describe('the deploy key', () => {
   const keys = {
     'carries options': `command="id" ${KEY_LINE}\n`,
-    'carries restrict and from': `restrict,from="1.2.3.4" ${KEY_LINE}\n`,
+    'carries restrict and from': `restrict,from="198.51.100.4" ${KEY_LINE}\n`,
     'is not ed25519': `ssh-rsa ${BLOB} fleetbase-deploy-uat\n`,
     'has the comment of micro-erp': `ssh-ed25519 ${BLOB} micro-erp-deploy-uat\n`,
     'has the prod comment': `ssh-ed25519 ${BLOB} fleetbase-deploy-prod\n`,
