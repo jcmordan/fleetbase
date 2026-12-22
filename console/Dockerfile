@@ -31,10 +31,8 @@ COPY .npmr[c] ./
 RUN npm install -g ember-cli pnpm 
 
 # Install git
-RUN apk update && apk add git openssh-client
-
-# Trust GitHub's RSA host key
-RUN mkdir -p -m 0600 ~/.ssh && ssh-keyscan github.com >> ~/.ssh/known_hosts
+# No ssh client or GitHub known_hosts: every dependency comes from the npm registry (pnpm-lock.yaml), none over git+ssh.
+RUN apk update && apk add git
 
 # Install app dependencies
 RUN pnpm install --frozen-lockfile
