@@ -13,9 +13,10 @@ FROM dunglas/frankenphp:1.14.2-php8.4.29-bookworm AS base
 # Install packages
 # default-mysql-client provides mysqldump (MariaDB's), which db:backup runs. Without it every
 # backup failed; the old command hid that and uploaded empty 20-byte gzip files.
-RUN apt-get update && apt-get install -y git bind9-utils mycli default-mysql-client nodejs npm nano uuid-runtime \
-  && mkdir -p /root/.ssh \
-  && ssh-keyscan github.com >> /root/.ssh/known_hosts
+# No GitHub known_hosts: nothing in this image uses git over ssh. Composer fetches over https (dist, https
+# sources) and the image holds no ssh key. The build used to run ssh-keyscan, which needs outbound port 22
+# and trusts whichever host answers.
+RUN apt-get update && apt-get install -y git bind9-utils mycli default-mysql-client nodejs npm nano uuid-runtime
 
 # Install PHP Extensions
 # PECL sometimes answers "No releases available" for a package it does have; the v0.8.0 image
