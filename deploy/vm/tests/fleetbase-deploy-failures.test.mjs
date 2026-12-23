@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, test } from 'node:test'
 import {
   BUNDLE_DIRS,
   ENV_KEYS,
+  INIT_SQL,
   PREFIX,
   REAL_TIMEOUT,
   RESTART_LINE,
@@ -257,13 +258,15 @@ describe('a bundle that differs from the host or lacks a path', () => {
     attemptBroken(() => rmSync(join(h.dir.config, 'api-common.env')), /^fleetbase-deploy: env not rendered: /)
   })
 
-  test('exits 4 naming the init script when it differs from the installed copy', () => {
-    attemptBroken(() => h.makeBundle(B.bundle, { sql: 'DROP DATABASE fleetbase;\n' }), drift('10-fleetbase-sandbox.sql'))
-  })
+  for (const name of Object.keys(INIT_SQL)) {
+    test(`exits 4 naming ${name} when it differs from the installed copy`, () => {
+      attemptBroken(() => h.makeBundle(B.bundle, { sql: { [name]: 'DROP DATABASE fleetbase;\n' } }), drift(name))
+    })
 
-  test('exits 4 naming the init script when it is not installed', () => {
-    attemptBroken(() => rmSync(join(h.dir.config, 'mysql-initdb.d', '10-fleetbase-sandbox.sql')), drift('10-fleetbase-sandbox.sql'))
-  })
+    test(`exits 4 naming ${name} when it is not installed`, () => {
+      attemptBroken(() => rmSync(join(h.dir.config, 'mysql-initdb.d', name)), drift(name))
+    })
+  }
 
   test('drift is found after the pull and before anything restarts', () => {
     const { mark } = attemptBroken(() => h.makeBundle(B.bundle, { units: { ...UNITS, 'queue.container': 'x\n' } }), drift('queue.container'))
@@ -351,9 +354,11 @@ describe('a bundle directory unpacked by an earlier deploy', () => {
     redeployBroken(() => put(join(h.dir.config, 'api-common.env'), 'APP_NAME=Other\n'), drift('api-common.env'))
   })
 
-  test('exits 4 naming the init script when the installed copy changed since the bundle was unpacked', () => {
-    redeployBroken(() => put(join(h.dir.config, 'mysql-initdb.d', '10-fleetbase-sandbox.sql'), 'SELECT 1;\n'), drift('10-fleetbase-sandbox.sql'))
-  })
+  for (const name of Object.keys(INIT_SQL)) {
+    test(`exits 4 naming ${name} when the installed copy changed since the bundle was unpacked`, () => {
+      redeployBroken(() => put(join(h.dir.config, 'mysql-initdb.d', name), 'SELECT 1;\n'), drift(name))
+    })
+  }
 
   test('exits 4 for a symlink planted in it, and never follows the link', () => {
     const victim = join(h.dir.root, 'victim')

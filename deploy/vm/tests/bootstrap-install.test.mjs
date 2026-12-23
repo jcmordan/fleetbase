@@ -32,6 +32,8 @@ const UNITS = [
 const VALIDATED = ['fleetbase.network', 'mysql-data.volume', 'api-extensions.volume', 'storage-app.volume', 'mysql.container', 'redis.container', 'mailpit.container', 'cloudflared.container']
 const DEPLOYED_UNITS = ['application', 'queue', 'scheduler', 'console', 'socket']
 const THIRD_PARTY = { mysql: IMAGES.mysql, redis: IMAGES.redis, mailpit: IMAGES.mailpit, cloudflared: IMAGES.cloudflared }
+// deploy/mysql/initdb.d, in the order MySQL runs them. bootstrap.sh lists each one (planned_paths, require_sources).
+const INIT_FILES = ['10-fleetbase-sandbox.sql', '20-fleetbase-storefront.sql']
 const repo = (...parts) => join(REPO_ROOT, 'deploy', ...parts)
 const unitPath = (...parts) => b.at('etc', 'containers', 'systemd', 'users', '1001', ...parts)
 const sameAsRepo = (installed, ...source) => {
@@ -124,10 +126,14 @@ describe('/etc/fleetbase', () => {
     assert.equal(mode(b.at('etc/fleetbase/api-common.env')), 0o644)
   })
 
-  test('holds a copy of the MySQL init script in a 0755 directory, 0644, world-readable for uid 999', () => {
+  test('holds a copy of each MySQL init script in a 0755 directory, 0644, world-readable for uid 999', () => {
     b.installOk()
-    sameAsRepo(b.at('etc/fleetbase/mysql-initdb.d/10-fleetbase-sandbox.sql'), 'mysql', 'initdb.d', '10-fleetbase-sandbox.sql')
-    assert.equal(mode(b.at('etc/fleetbase/mysql-initdb.d/10-fleetbase-sandbox.sql')), 0o644)
+    assert.deepEqual(readdirSync(repo('mysql', 'initdb.d')).sort(), INIT_FILES)
+    assert.deepEqual(readdirSync(b.at('etc/fleetbase/mysql-initdb.d')).sort(), INIT_FILES)
+    for (const name of INIT_FILES) {
+      sameAsRepo(b.at(`etc/fleetbase/mysql-initdb.d/${name}`), 'mysql', 'initdb.d', name)
+      assert.equal(mode(b.at(`etc/fleetbase/mysql-initdb.d/${name}`)), 0o644, name)
+    }
     assert.equal(mode(b.at('etc/fleetbase/mysql-initdb.d')), 0o755)
   })
 

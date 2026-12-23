@@ -36,7 +36,11 @@ export const UNITS = {
   'fleetbase.network': '[Network]\nNetworkName=fleetbase\n',
 }
 const API_COMMON = 'APP_NAME=Fleetbase\nAPP_ENV=production\n'
-const INIT_SQL = 'CREATE DATABASE IF NOT EXISTS `fleetbase_sandbox`;\n'
+// The MySQL init scripts, as bootstrap installs them and the bundle carries them (deploy/mysql/initdb.d).
+export const INIT_SQL = {
+  '10-fleetbase-sandbox.sql': 'CREATE DATABASE IF NOT EXISTS `fleetbase_sandbox`;\n',
+  '20-fleetbase-storefront.sql': 'CREATE DATABASE IF NOT EXISTS `fleetbase_storefront`;\n',
+}
 export const BUNDLE_DIRS = ['deploy/quadlet', 'deploy/env', 'docker-entrypoint-initdb.d']
 
 export const hexOf = value => value.slice('sha256:'.length)
@@ -69,7 +73,7 @@ export function createHarness() {
   // What bootstrap.sh --registry writes: the registry every Fleetbase image ref is built from.
   put(join(dir.config, 'image-registry'), `${REGISTRY}\n`)
   put(join(dir.config, 'api-common.env'), API_COMMON)
-  put(join(dir.config, 'mysql-initdb.d', '10-fleetbase-sandbox.sql'), INIT_SQL)
+  for (const [name, body] of Object.entries(INIT_SQL)) put(join(dir.config, 'mysql-initdb.d', name), body)
   put(join(dir.config, 'registry', 'auth.json'), `{"auths":{"x":{"auth":"${AUTH_SENTINEL}"}}}\n`, 0o640)
   put(join(dir.config, 'registry', 'kv_version'), '3\n', 0o640)
   for (const [name, keys] of Object.entries(ENV_KEYS)) writeEnv(dir, name, 3, keys)
@@ -109,9 +113,11 @@ export function createHarness() {
   h.expectedDropin = (kind, value) => `[Container]\nImage=${ref(kind, value)}\n`
 
   // The archive the fake `podman export` streams: the paths the script requires, 0600 in 0700 directories.
-  h.makeBundle = (value, { omit, units = UNITS, common = API_COMMON, sql = INIT_SQL, extra } = {}) => {
+  h.makeBundle = (value, { omit, units = UNITS, common = API_COMMON, sql = {}, extra } = {}) => {
     const root_ = join(dir.stub, `bundle-${hexOf(value)}`)
-    const files = { 'deploy/env/api-common.env': common, 'docker-entrypoint-initdb.d/10-fleetbase-sandbox.sql': sql }
+    const files = { 'deploy/env/api-common.env': common }
+    // `sql` replaces the body of the init scripts it names.
+    for (const [name, body] of Object.entries({ ...INIT_SQL, ...sql })) files[`docker-entrypoint-initdb.d/${name}`] = body
     for (const [name, body] of Object.entries(units)) files[`deploy/quadlet/${name}`] = body
     for (const [rel, body] of Object.entries(files)) {
       if (omit && rel.startsWith(omit)) continue

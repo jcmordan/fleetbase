@@ -33,7 +33,8 @@ lingering, its own range of 65536 subordinate ids.
 | `/etc/fleetbase/expected.env` | `EXPECTED_TUNNEL_ID`, `EXPECTED_CONSOLE_HOST`, `EXPECTED_API_HOST`, `EXPECTED_SOCKET_HOST`: what the rendered secrets must match | root, 0644 | bootstrap |
 | `/etc/fleetbase/ssh/authorized_keys` | `restrict,from="<ci-host-ip>",command="/usr/local/bin/fleetbase-deploy" ssh-ed25519 <key> fleetbase-deploy-uat` | root, 0644 | bootstrap |
 | `/etc/fleetbase/api-common.env` | Non-secret API settings. Must equal the copy in the bundle | root, 0644 | bootstrap |
-| `/etc/fleetbase/mysql-initdb.d/10-fleetbase-sandbox.sql` | Creates the sandbox database. Must equal the copy in the bundle | root, 0644 | bootstrap |
+| `/etc/fleetbase/mysql-initdb.d/10-fleetbase-sandbox.sql` | Creates the sandbox database and grants the app user on it. Must equal the copy in the bundle | root, 0644 | bootstrap |
+| `/etc/fleetbase/mysql-initdb.d/20-fleetbase-storefront.sql` | The same for the Storefront database | root, 0644 | bootstrap |
 | `/etc/fleetbase/console/fleetbase.config.json` | API and socket hosts the console reads at run time | root, 0644 | bootstrap |
 | `/etc/fleetbase/rendered/` | Staged renders. The stack never reads them | root, 0700 | agent |
 | `/etc/fleetbase/env/` | `api.env`, `mysql.env`, `socket.env`, `cloudflared.env`. Line 1 of each is `FLEETBASE_KV_VERSION=<n>` | dir `root:fleetbase` 0750, files `root:fleetbase` 0640 | agent hook |
@@ -136,6 +137,28 @@ It is safe to re-run, and needed whenever `deploy/quadlet/`, `deploy/env/`, `dep
 a deploy refuses with exit 4 until then. It never touches `role_id` or `secret_id` and never creates the tunnel
 marker. When the agent has staged renders it runs the hook once more, which try-restarts the units of any file it
 promotes. The agent reads `agent.hcl` and its templates only at start: restart it after a run that changed them.
+
+### First deploy failed after MySQL initialised
+
+The API connects as `fleetbase`, not as root, so every database it uses besides `fleetbase` must be created and
+granted by `deploy/mysql/initdb.d`. MySQL runs those files only when it starts on an empty data volume. A volume
+initialised with an older set keeps the old grants: the deploy exits 8 with `1044 Access denied for user
+'fleetbase'@'%' to database '<name>'` from `mysql:createdb`, and nothing is restarted. Bootstrap from the new commit
+first (a deploy refuses with exit 4 until then), then see what the volume holds. As root on the VM:
+
+```sh
+fb() (cd / && sudo -u fleetbase XDG_RUNTIME_DIR="/run/user/$(id -u fleetbase)" "$@")
+sql() { fb podman exec -i mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot -N'; }
+echo "SELECT table_schema, COUNT(*) FROM information_schema.tables WHERE table_schema LIKE 'fleetbase%' GROUP BY table_schema;" | sql
+```
+
+- **No line for `fleetbase`**: the volume holds no data, so recreating it is safe. MySQL then runs the new files on its
+  next start, which the next deploy does:
+  `fb systemctl --user stop mysql.service mysql-data-volume.service && fb podman volume rm fleetbase-mysql-data`.
+- **Any line for `fleetbase`**: never remove the volume. Apply each new init file once, as root of MySQL, for example
+  `sql < /etc/fleetbase/mysql-initdb.d/20-fleetbase-storefront.sql`. The files are idempotent.
+
+Then deploy again.
 
 ## Tests
 

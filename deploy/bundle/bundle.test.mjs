@@ -60,6 +60,10 @@ describe('the bundle build context (deploy/)', () => {
     assert.ok(existsSync(dir) && readdirSync(dir).some(name => name.endsWith('.sql')))
   })
 
+  test('every MySQL init file is a numbered .sql script, so the entrypoint runs each one in a known order', () => {
+    for (const name of readdirSync(join(DEPLOY, 'mysql', 'initdb.d'))) assert.match(name, /^\d{2}-[a-z0-9-]+\.sql$/)
+  })
+
   test('the quadlet directory of the context is the one bootstrap installs from', () => {
     const quadlet = join(DEPLOY, 'quadlet')
     assert.ok(existsSync(quadlet) && readdirSync(quadlet).some(name => name.endsWith('.container')))
