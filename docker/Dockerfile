@@ -23,13 +23,16 @@ RUN apt-get update && apt-get install -y git bind9-utils mycli default-mysql-cli
 # build failed on exactly that for apcu. Retry with a growing delay rather than fail the release.
 # install-php-extensions skips modules that are already installed, so a retry only redoes what
 # failed. geos is built from source below instead.
+# redis is pinned: 6.4.0 asks a new configure question (phpser) that the installer bundled in this
+# base image answers wrongly, so the build fails. Unpin once the base image ships an installer that
+# handles it (upstream docker-php-extension-installer, 2026-11-23).
 RUN set -u; \
   for attempt in 1 2 3 4; do \
     if install-php-extensions \
       pdo_mysql \
       gd \
       bcmath \
-      redis \
+      redis-6.3.0 \
       intl \
       zip \
       gmp \
