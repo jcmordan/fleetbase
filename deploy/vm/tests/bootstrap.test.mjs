@@ -63,6 +63,7 @@ describe('dry run', () => {
       /\/etc\/fleetbase\/expected\.env/,
       /\/etc\/fleetbase\/api-common\.env/,
       /\/etc\/fleetbase\/mysql-initdb\.d\/10-fleetbase-sandbox\.sql/,
+      /\/etc\/fleetbase\/mysql-initdb\.d\/20-fleetbase-storefront\.sql/,
       /\/etc\/fleetbase\/console\/fleetbase\.config\.json/,
       /\/etc\/ssh\/sshd_config\.d\/50-fleetbase\.conf/,
       /sshd -t/,

@@ -4,8 +4,9 @@
 # digest (never :latest).
 # Never published to the host: only containers on the fleetbase network reach it.
 # The image creates the `fleetbase` database and the user `fleetbase` (all rights on it) from the
-# MYSQL_* variables on its first start, then runs /docker-entrypoint-initdb.d, which holds the
-# sandbox database and its grant. The API never connects as root.
+# MYSQL_* variables on its first start, then runs /docker-entrypoint-initdb.d, which creates the
+# other databases the API uses (`fleetbase_sandbox`, `fleetbase_storefront`) and grants the user on
+# each. The API never connects as root.
 
 [Unit]
 Description=Fleetbase MySQL

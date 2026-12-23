@@ -285,7 +285,8 @@ planned_paths() {
   local rel name
   echo "$CONFIG"
   for rel in environment expected.env image-registry ssh ssh/authorized_keys api-common.env mysql-initdb.d \
-    mysql-initdb.d/10-fleetbase-sandbox.sql console console/fleetbase.config.json rendered env registry; do
+    mysql-initdb.d/10-fleetbase-sandbox.sql mysql-initdb.d/20-fleetbase-storefront.sql console \
+    console/fleetbase.config.json rendered env registry; do
     echo "$CONFIG/$rel"
   done
   echo "$STACK_HOME"
@@ -400,7 +401,7 @@ require_sources() {
   local file
   for file in "$SRC/fleetbase-deploy" "$SRC/sshd-fleetbase.conf" "$AGENT_SRC/apply-fleetbase.sh" \
     "$AGENT_SRC/agent.hcl" "$AGENT_SRC/policy.hcl" "$AGENT_SRC/$AGENT_UNIT.service" \
-    "$ENV_SRC/api-common.env" "$INITDB_SRC/10-fleetbase-sandbox.sql"; do
+    "$ENV_SRC/api-common.env" "$INITDB_SRC/10-fleetbase-sandbox.sql" "$INITDB_SRC/20-fleetbase-storefront.sql"; do
     [ -f "$file" ] || die_usage "missing source file $file: run this from a complete checkout"
   done
   [ -d "$QUADLET_SRC" ] || die_usage "missing $QUADLET_SRC: run this from a complete checkout"

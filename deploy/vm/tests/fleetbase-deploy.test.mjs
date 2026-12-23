@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, test } from 'node:test'
 import {
   AUTH_SENTINEL,
   DEP_UNITS,
+  INIT_SQL,
   PINNED,
   PREFIX,
   REFUSED_INPUT,
@@ -332,11 +333,14 @@ describe('a deploy of four new digests', () => {
     h.deployOk(A)
     const dir = h.bundleDir(A.bundle)
     for (const path of ['deploy/quadlet', 'deploy/env', 'docker-entrypoint-initdb.d']) assert.ok(statSync(join(dir, path)).isDirectory(), path)
-    const sql = join(dir, 'docker-entrypoint-initdb.d', '10-fleetbase-sandbox.sql')
+    assert.deepEqual(readdirSync(join(dir, 'docker-entrypoint-initdb.d')).sort(), Object.keys(INIT_SQL).sort())
     // The fixture directories are 0700 and its files 0600, so this proves the script opens them up.
     for (const path of ['', 'deploy', 'deploy/quadlet', 'docker-entrypoint-initdb.d']) assert.equal(mode(join(dir, path)) & 0o055, 0o055, path)
-    assert.equal(mode(sql) & 0o044, 0o044)
-    assert.equal(mode(sql) & 0o022, 0)
+    for (const name of Object.keys(INIT_SQL)) {
+      const sql = join(dir, 'docker-entrypoint-initdb.d', name)
+      assert.equal(mode(sql) & 0o044, 0o044, name)
+      assert.equal(mode(sql) & 0o022, 0, name)
+    }
     assert.deepEqual(readdirSync(join(h.dir.state, 'bundles')), [hexOf(A.bundle)])
     assert.equal(h.linkTarget('current'), dir)
     assert.equal(lstatSync(join(h.dir.state, 'previous'), { throwIfNoEntry: false }), undefined)
