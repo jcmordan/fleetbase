@@ -11,12 +11,18 @@ on:
             - 'Jenkinsfile'
             - 'ci/**'
             - 'deploy/**'
+            - 'console/Dockerfile'
+            - 'console/config/**'
+            - 'console/app/utils/runtime-config.js'
             - '.github/workflows/infra.yml'
     pull_request:
         paths:
             - 'Jenkinsfile'
             - 'ci/**'
             - 'deploy/**'
+            - 'console/Dockerfile'
+            - 'console/config/**'
+            - 'console/app/utils/runtime-config.js'
             - '.github/workflows/infra.yml'
     workflow_dispatch:
 

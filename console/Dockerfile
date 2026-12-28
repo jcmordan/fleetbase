@@ -40,6 +40,11 @@ RUN pnpm install --frozen-lockfile
 # Copy the console directory contents into the container at /console
 COPY . .
 
+# A production build ignores fleetbase.config.json unless this is "false". With it, one image serves any
+# installation: mount the file with that installation's hosts over /usr/share/nginx/html/fleetbase.config.json.
+# No default and no ENV, so a build without the argument is unchanged.
+ARG DISABLE_RUNTIME_CONFIG
+
 # Build the application
 RUN pnpm build --environment $ENVIRONMENT
 
