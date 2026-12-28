@@ -57,6 +57,9 @@ Bootstrap only checks, and never writes, two shared files that the host must alr
   `application`, `queue` and `scheduler` run the same API image.
 - The five deployed units have no image, so no service, until the first deploy. That deploy also starts MySQL, Redis
   and Mailpit.
+- Build the console image with `--build-arg ENVIRONMENT=production --build-arg DISABLE_RUNTIME_CONFIG=false`. Without
+  the second argument it ignores the mounted `fleetbase.config.json` and calls the API host it was built with. No host
+  is needed at build time, so one image serves any installation. Browsers cache the file's values for up to an hour.
 - Published on `127.0.0.1` only: API `18000`, console `18001`, socket `18002`, Mailpit UI `18025`. MySQL, Redis and the
   socket's internal port `8001` are never published.
 
